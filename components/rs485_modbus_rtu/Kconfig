@@ -1,0 +1,50 @@
+menu "Modbus RTU Master (RS-485)"
+
+config RS485_UART_NUM
+    int "UART port (0..2)"
+    range 0 2
+    default 1
+
+config RS485_TX_PIN
+    int "TX GPIO"
+    default 17
+
+config RS485_RX_PIN
+    int "RX GPIO"
+    default 16
+
+config RS485_RTS_AS_DE
+    bool "Use RTS as DE for RS485 half-duplex (ESP-IDF HW RS485)"
+    default y
+    help
+      Si está habilitado, el driver UART usará RTS para controlar DE automáticamente
+      en modo UART_MODE_RS485_HALF_DUPLEX.
+
+config RS485_RTS_PIN
+    int "RTS/DE GPIO (si se usa HW RS485)"
+    depends on RS485_RTS_AS_DE
+    default 21
+
+config RS485_BAUD
+    int "Baudrate"
+    default 9600
+
+config RS485_PARITY
+    int "Parity (0:None,1:Odd,2:Even)"
+    range 0 2
+    default 0
+
+config RS485_STOP_BITS
+    int "Stop bits (1 o 2)"
+    range 1 2
+    default 1
+
+config MODBUS_DEFAULT_TIMEOUT_MS
+    int "Request timeout (ms)"
+    default 200
+
+config MODBUS_DEFAULT_RETRIES
+    int "Retries"
+    default 2
+
+endmenu
