@@ -1,11 +1,42 @@
 #include "modbus_rtu.h"
-#include "esp_check.h"
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include <string.h>
+#include <inttypes.h>
+#include "esp_log.h"
+#include "esp_check.h"
 
 static const char *TAG = "MODBUS_RTU";
+
+// 8N1 ≈ 10 bits/byte (+4 bytes margen)
+static inline uint32_t calc_tx_wait_ms(size_t nbytes, uint32_t baud)
+{
+    uint32_t bits = (uint32_t)(nbytes + 4) * 10;
+    uint32_t ms = (bits * 1000U + baud - 1) / baud; // ceil
+    if (ms < 20)  ms = 20;
+    if (ms > 500) ms = 500;
+    return ms;
+}
+
+static esp_err_t mb_send(uart_port_t uart_num, const uint8_t *data, size_t len, uint32_t baud)
+{
+    if (!data || !len) return ESP_ERR_INVALID_ARG;
+
+    size_t sent = 0;
+    while (sent < len) {
+        int w = uart_write_bytes(uart_num, (const char*)data + sent, len - sent);
+        if (w < 0) return ESP_FAIL;
+        sent += (size_t)w;
+    }
+
+    uint32_t tx_ms = calc_tx_wait_ms(len, baud);
+    esp_err_t wait = uart_wait_tx_done(uart_num, pdMS_TO_TICKS(tx_ms));
+    if (wait != ESP_OK) {
+        // usar PRIu32 para no disparar -Wformat con este toolchain
+        ESP_LOGW(TAG, "TX wait timed out (%" PRIu32 " ms), la trama igual salió", tx_ms);
+    }
+    return ESP_OK;
+}
 
 static uint16_t mb_crc16(const uint8_t *data, size_t len)
 {
@@ -22,21 +53,23 @@ static uint16_t mb_crc16(const uint8_t *data, size_t len)
 
 esp_err_t modbus_rtu_init(modbus_rtu_master_t *ctx, const modbus_rtu_cfg_t *user)
 {
-    ESP_RETURN_ON_FALSE(ctx, ESP_ERR_INVALID_ARG, TAG, "ctx null");
+    ESP_RETURN_ON_FALSE(ctx,  ESP_ERR_INVALID_ARG, TAG, "ctx null");
+    ESP_RETURN_ON_FALSE(user, ESP_ERR_INVALID_ARG, TAG, "cfg null");
+
     modbus_rtu_cfg_t cfg = *user;
 
     if (cfg.uart_num < 0) cfg.uart_num = CONFIG_RS485_UART_NUM;
-    if (cfg.tx_io < 0)    cfg.tx_io    = CONFIG_RS485_TX_PIN;
-    if (cfg.rx_io < 0)    cfg.rx_io    = CONFIG_RS485_RX_PIN;
+    if (cfg.tx_io   < 0)  cfg.tx_io    = CONFIG_RS485_TX_PIN;
+    if (cfg.rx_io   < 0)  cfg.rx_io    = CONFIG_RS485_RX_PIN;
 #if CONFIG_RS485_RTS_AS_DE
-    if (cfg.rts_io < 0)   cfg.rts_io   = CONFIG_RS485_RTS_PIN;
+    if (cfg.rts_io  < 0)  cfg.rts_io   = CONFIG_RS485_RTS_PIN;
     cfg.use_rs485_hw = true;
 #endif
     if (cfg.baudrate <= 0) cfg.baudrate = CONFIG_RS485_BAUD;
 
     // Paridad
     switch (CONFIG_RS485_PARITY) {
-        case 1: cfg.parity = UART_PARITY_ODD; break;
+        case 1: cfg.parity = UART_PARITY_ODD;  break;
         case 2: cfg.parity = UART_PARITY_EVEN; break;
         default: cfg.parity = UART_PARITY_DISABLE; break;
     }
@@ -44,7 +77,7 @@ esp_err_t modbus_rtu_init(modbus_rtu_master_t *ctx, const modbus_rtu_cfg_t *user
     cfg.stop_bits = (CONFIG_RS485_STOP_BITS == 2) ? UART_STOP_BITS_2 : UART_STOP_BITS_1;
 
     if (cfg.timeout_ms == 0) cfg.timeout_ms = CONFIG_MODBUS_DEFAULT_TIMEOUT_MS;
-    if (cfg.retries == 0)     cfg.retries    = CONFIG_MODBUS_DEFAULT_RETRIES;
+    if (cfg.retries    == 0) cfg.retries    = CONFIG_MODBUS_DEFAULT_RETRIES;
 
     ctx->cfg = cfg;
 
@@ -67,7 +100,7 @@ esp_err_t modbus_rtu_init(modbus_rtu_master_t *ctx, const modbus_rtu_cfg_t *user
         // El driver controla DE por RTS automáticamente.
     } else {
         ESP_RETURN_ON_ERROR(uart_set_mode(cfg.uart_num, UART_MODE_UART), TAG, "uart mode");
-        // (Si no usas HW RS485, aquí implementarías manejo manual de DE/RE con un GPIO)
+        // Con MAX13487/autodirection no usamos RTS/DE.
     }
 
     return ESP_OK;
@@ -80,71 +113,47 @@ esp_err_t modbus_rtu_deinit(modbus_rtu_master_t *ctx)
     return ESP_OK;
 }
 
-// —— Helpers de TX/RX con timeout (bloqueantes)
-static esp_err_t mb_txrx(modbus_rtu_master_t *ctx, const uint8_t *pdu, size_t pdu_len,
-                         uint8_t *rx, size_t rx_max, size_t *rx_len)
-{
-    // Armar ADU (addr + PDU + CRC)
-    uint8_t adu[256];
-    if (pdu_len + 3 > sizeof(adu)) return ESP_ERR_NO_MEM;
-    memcpy(&adu[1], pdu, pdu_len);
-    // Nota: el primer byte (adu[0]) se pone fuera (el caller lo setea con el slave id)
-
-    // TX
-    ESP_RETURN_ON_ERROR(uart_flush_input(ctx->cfg.uart_num), TAG, "flush");
-    ESP_RETURN_ON_ERROR(uart_write_bytes(ctx->cfg.uart_num, (const char*)adu, pdu_len+3), TAG, "write");
-    ESP_RETURN_ON_ERROR(uart_wait_tx_done(ctx->cfg.uart_num, pdMS_TO_TICKS(ctx->cfg.timeout_ms)), TAG, "txdone");
-
-    // RX — leer hasta tener al menos addr, func, len/datos y CRC; aquí simplificado:
-    int tmo = (int)ctx->cfg.timeout_ms;
-    int got = 0;
-    while (tmo > 0 && got < (int)rx_max) {
-        int n = uart_read_bytes(ctx->cfg.uart_num, rx + got, rx_max - got, pdMS_TO_TICKS(10));
-        if (n > 0) got += n;
-        tmo -= 10;
-        // (Podrías romper antes si ya tienes longitud esperada según función)
-    }
-    if (rx_len) *rx_len = got;
-    return (got > 0) ? ESP_OK : ESP_ERR_TIMEOUT;
-}
-
-// Implementaciones públicas (muy abreviadas, dejan claro el patrón)
 esp_err_t modbus_read_holding_regs(modbus_rtu_master_t *ctx, uint8_t id,
                                    uint16_t addr, uint16_t qty, uint16_t *out)
 {
+    ESP_RETURN_ON_FALSE(ctx && out && qty, ESP_ERR_INVALID_ARG, TAG, "args");
+
     uint8_t pdu[5];
     pdu[0] = 0x03;
     pdu[1] = addr >> 8; pdu[2] = addr & 0xFF;
     pdu[3] = qty  >> 8; pdu[4] = qty  & 0xFF;
 
-    // Armar ADU local para CRC correcto:
-    uint8_t adu[256];
+    // ADU = [id][pdu...][CRClo][CRChi]
+    uint8_t adu[1 + sizeof(pdu) + 2];
     adu[0] = id;
     memcpy(&adu[1], pdu, sizeof(pdu));
     uint16_t crc = mb_crc16(adu, 1 + sizeof(pdu));
-    adu[1 + sizeof(pdu)] = crc & 0xFF;
-    adu[2 + sizeof(pdu)] = crc >> 8;
+    adu[1 + sizeof(pdu) + 0] = (uint8_t)(crc & 0xFF);
+    adu[1 + sizeof(pdu) + 1] = (uint8_t)(crc >> 8);
 
-    uint8_t rx[256]; size_t rxn = 0;
     ESP_RETURN_ON_ERROR(uart_flush_input(ctx->cfg.uart_num), TAG, "flush");
-    ESP_RETURN_ON_ERROR(uart_write_bytes(ctx->cfg.uart_num, (const char*)adu, 1+sizeof(pdu)+2), TAG, "write");
-    ESP_RETURN_ON_ERROR(uart_wait_tx_done(ctx->cfg.uart_num, pdMS_TO_TICKS(ctx->cfg.timeout_ms)), TAG, "txdone");
+    ESP_RETURN_ON_ERROR(
+        mb_send(ctx->cfg.uart_num, adu, sizeof(adu), ctx->cfg.baudrate),
+        TAG, "write"
+    );
 
+    uint8_t rx[256];
     int tmo = (int)ctx->cfg.timeout_ms;
     int got = 0;
     while (tmo > 0 && got < (int)sizeof(rx)) {
         int n = uart_read_bytes(ctx->cfg.uart_num, rx + got, sizeof(rx) - got, pdMS_TO_TICKS(10));
         if (n > 0) got += n;
         tmo -= 10;
-        if (got >= 5 && rx[1] == 0x03) { /* podrías verificar byte count y cortar */ }
+        // (Opcional: cortar cuando rx[2] (byte count) esté completo)
     }
     if (got < 5) return ESP_ERR_TIMEOUT;
 
     // Verificar CRC
-    uint16_t rcrc = (rx[got-1] << 8) | rx[got-2];
+    uint16_t rcrc = (uint16_t)((rx[got-1] << 8) | rx[got-2]);
     if (mb_crc16(rx, got-2) != rcrc) return ESP_ERR_INVALID_CRC;
 
-    // Parseo simple (func 0x03): rx[2] = byte count
+    // Parseo simple (func 0x03)
+    if (rx[1] != 0x03) return ESP_ERR_INVALID_RESPONSE;
     uint8_t bc = rx[2];
     if (bc != qty * 2) return ESP_ERR_INVALID_SIZE;
 
@@ -157,38 +166,43 @@ esp_err_t modbus_read_holding_regs(modbus_rtu_master_t *ctx, uint8_t id,
 esp_err_t modbus_write_single_reg(modbus_rtu_master_t *ctx, uint8_t id,
                                   uint16_t addr, uint16_t value)
 {
+    ESP_RETURN_ON_FALSE(ctx, ESP_ERR_INVALID_ARG, TAG, "ctx null");
+
     uint8_t pdu[5] = {0x06, addr >> 8, addr & 0xFF, value >> 8, value & 0xFF};
-    uint8_t adu[256];
+    uint8_t adu[1 + sizeof(pdu) + 2];
+
     adu[0] = id;
     memcpy(&adu[1], pdu, sizeof(pdu));
     uint16_t crc = mb_crc16(adu, 1 + sizeof(pdu));
-    adu[1 + sizeof(pdu)] = crc & 0xFF;
-    adu[2 + sizeof(pdu)] = crc >> 8;
+    adu[1 + sizeof(pdu) + 0] = (uint8_t)(crc & 0xFF);
+    adu[1 + sizeof(pdu) + 1] = (uint8_t)(crc >> 8);
 
     ESP_RETURN_ON_ERROR(uart_flush_input(ctx->cfg.uart_num), TAG, "flush");
-    ESP_RETURN_ON_ERROR(uart_write_bytes(ctx->cfg.uart_num, (const char*)adu, 1+sizeof(pdu)+2), TAG, "write");
-    ESP_RETURN_ON_ERROR(uart_wait_tx_done(ctx->cfg.uart_num, pdMS_TO_TICKS(ctx->cfg.timeout_ms)), TAG, "txdone");
+    ESP_RETURN_ON_ERROR(
+        mb_send(ctx->cfg.uart_num, adu, sizeof(adu), ctx->cfg.baudrate),
+        TAG, "write"
+    );
 
-    uint8_t rx[256]; int got = uart_read_bytes(ctx->cfg.uart_num, rx, sizeof(rx), pdMS_TO_TICKS(ctx->cfg.timeout_ms));
+    // Si no hay esclavo, esto va a devolver timeout y está bien para el sniffing:
+    uint8_t rx[256];
+    int got = uart_read_bytes(ctx->cfg.uart_num, rx, sizeof(rx), pdMS_TO_TICKS(ctx->cfg.timeout_ms));
     if (got < 8) return ESP_ERR_TIMEOUT;
-    if (mb_crc16(rx, got-2) != ((rx[got-1]<<8)|rx[got-2])) return ESP_ERR_INVALID_CRC;
-    // La eco-respuesta de 0x06 debe repetir addr y value
+    if (mb_crc16(rx, got-2) != (uint16_t)((rx[got-1] << 8) | rx[got-2])) return ESP_ERR_INVALID_CRC;
+    // La eco-respuesta de 0x06 debe repetir addr y value (puedes validarlo aquí si querés).
     return ESP_OK;
 }
 
 esp_err_t modbus_write_multiple_regs(modbus_rtu_master_t *ctx, uint8_t id,
                                      uint16_t addr, uint16_t qty, const uint16_t *values)
 {
-    // (Similar: función 0x10 con byte count y payload)
+    (void)ctx; (void)id; (void)addr; (void)qty; (void)values;
     return ESP_ERR_NOT_SUPPORTED; // completar luego
 }
 
-
 esp_err_t modbus_send_dummy(modbus_rtu_master_t *ctx, uint8_t slave_id)
 {
-    if (!ctx) return ESP_ERR_INVALID_ARG;
+    ESP_RETURN_ON_FALSE(ctx, ESP_ERR_INVALID_ARG, TAG, "ctx null");
 
-    // ADU: [ID][PDU...][CRClo][CRChi]
     // PDU (0x06): [Func=0x06][AddrHi][AddrLo][ValHi][ValLo]
     uint8_t pdu[5] = { 0x06, 0x12, 0x34, 0xAB, 0xCD };
 
@@ -198,14 +212,12 @@ esp_err_t modbus_send_dummy(modbus_rtu_master_t *ctx, uint8_t slave_id)
 
     uint16_t crc = mb_crc16(adu, 1 + sizeof(pdu));
     adu[1 + sizeof(pdu) + 0] = (uint8_t)(crc & 0xFF);      // CRC lo
-    adu[1 + sizeof(pdu) + 1] = (uint8_t)((crc >> 8) & 0xFF); // CRC hi
+    adu[1 + sizeof(pdu) + 1] = (uint8_t)(crc >> 8);        // CRC hi
 
-    // Limpia RX y transmite
     ESP_RETURN_ON_ERROR(uart_flush_input(ctx->cfg.uart_num), TAG, "flush");
-    int wr = uart_write_bytes(ctx->cfg.uart_num, (const char*)adu, sizeof(adu));
-    if (wr != (int)sizeof(adu)) return ESP_FAIL;
-
-    // Espera a que vacíe el FIFO (DE se gestiona en HW si usas RS485_HALF_DUPLEX)
-    ESP_RETURN_ON_ERROR(uart_wait_tx_done(ctx->cfg.uart_num, pdMS_TO_TICKS(ctx->cfg.timeout_ms)), TAG, "txdone");
+    ESP_RETURN_ON_ERROR(
+        mb_send(ctx->cfg.uart_num, adu, sizeof(adu), ctx->cfg.baudrate),
+        TAG, "write"
+    );
     return ESP_OK;
 }
